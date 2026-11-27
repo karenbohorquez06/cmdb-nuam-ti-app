@@ -1,0 +1,25 @@
+# OPCIONAL: solo para hosts Linux con Docker (no aplica a la POC en Windows Server 2019).
+# El puerto se publica SOLO en 127.0.0.1 del host: debe exponerse a la red mediante un proxy
+# inverso con autenticacion corporativa que envie la cabecera X-CMDB-User.
+services:
+  validador-cmdb:
+    build: .
+    image: validador-cmdb:1.0.1
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8501"
+      LOG_DIR: /app/logs
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - ./logs:/app/logs
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 4g

@@ -1,0 +1,14 @@
+.git
+.venv
+.venv-1
+venv
+__pycache__
+*.pyc
+.env
+logs
+dist
+wheels
+tools
+.claude
+deploy
+docs

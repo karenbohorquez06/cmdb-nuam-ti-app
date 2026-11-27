@@ -4,18 +4,30 @@ No conocen el estado del asistente: reciben todo por parámetro, así que pueden
 usarse desde cualquier paso.
 """
 import html as html_lib
+import logging
+import traceback
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import configuracion
 import data_loader as dl
 from ui.styles import AMARILLO_FONDO, CELDA_ROJA, ROJO_FONDO, VERDE_FONDO
 
 def show_error(exc, context="procesar la información"):
-    """Muestra un error en lenguaje natural."""
+    """Muestra un error en lenguaje natural; el detalle técnico queda plegado."""
     message, suggestion = dl.friendly_message(exc, context)
     st.error(f"**{message}**\n\n{suggestion or ''}")
+    detalle = getattr(exc, "technical", None) or "".join(
+        traceback.format_exception(type(exc), exc, exc.__traceback__))
+    # El detalle completo siempre queda en logs/app.log; en producción no se muestra al usuario.
+    logging.getLogger("cmdb.app").error("Error al %s: %s", context, detalle.strip())
+    if configuracion.actual().mostrar_detalle_tecnico:
+        with st.expander("Detalle técnico (para soporte)"):
+            st.code(detalle, language=None)
+    else:
+        st.caption("El detalle técnico quedó registrado en el log de la aplicación.")
 
 
 def show_file_warnings(warnings):

@@ -1,54 +1,100 @@
-"""Reglas de validación por esquema (Licencias TI, Dominios, Certificados)."""
+"""Reglas de validación por esquema.
+
+Los valores permitidos y los maestros de referencia se editan en catalogos.py.
+Una lista vacía en el catálogo significa que ese campo no se valida.
+Las comparaciones contra el catálogo ignoran mayúsculas y tildes.
+
+Los esquemas CMDB (Organizaciones, Proveedores, Contratos, Telecomunicaciones y
+Seguridad Informática)
+se definen de forma declarativa en reglas_cmdb.py y se registran al final.
+"""
 import re
 import ipaddress
-from datetime import datetime
-import unicodedata
+from datetime import date, datetime
 
 import pandas as pd
 
+import catalogos
+import reglas_cmdb
+from validacion_base import (  # noqa: F401  (se reexportan para las pruebas)
+    DOMAIN_RE, EMAIL_RE, TICKET_RE, URL_RE, _missing_column_warnings, _norm,
+    _normalized_column, _null_counts, _null_ratio, _num, _present, _resolve_columns, _text,
+)
 
-def _num(row, col):
-    """Valor numérico de una celda, o None si está vacía o no es número."""
-    value = pd.to_numeric(row.get(col), errors="coerce")
-    return None if pd.isna(value) else float(value)
+
+def _cell(row, columns, key):
+    """Valor de la celda para la clave, o None si la columna no existe."""
+    return row[columns[key]] if key in columns else None
+
+
+def _check_dates(row, idx, columns, start_key, end_key, start_label, errors, warnings):
+    start, end = _cell(row, columns, start_key), _cell(row, columns, end_key)
+    if not (_present(start) and _present(end)):
+        return
+    try:
+        if pd.to_datetime(start) > pd.to_datetime(end):
+            errors.append(f"Fila {idx}: {start_label} es posterior a Fecha Vencimiento")
+    except (ValueError, TypeError):
+        warnings.append(f"Fila {idx}: Formato de fecha inválido")
+
+
+def _check_pais(row, idx, columns, paises, errors):
+    pais = _cell(row, columns, "pais")
+    if paises and _present(pais) and _norm(pais) not in paises:
+        errors.append(f"Fila {idx}: País '{pais}' no permitido")
+
+
+def _check_url(row, idx, columns, label, warnings):
+    url = _cell(row, columns, "enlace")
+    if _present(url) and not URL_RE.match(_text(url)):
+        warnings.append(f"Fila {idx}: URL inválida en {label}: {url}")
+
+
+LICENCIAS_FIELDS = {
+    "producto": ("Producto asociado", "Producto"),
+    "responsable": ("Responsable / Correo", "Responsable", "Correo Responsable"),
+    "pais": ("Pais", "País"),
+    "total": ("Cantidad Total",),
+    "asignadas": ("Cantidad Asignadas", "Cantidad Asignada"),
+    "disponible": ("Cantidad Disponible",),
+    "fecha_compra": ("Fecha Compra", "Fecha de Compra"),
+    "fecha_vencimiento": ("Fecha Vencimiento", "Fecha de Vencimiento"),
+    "enlace": ("Enlace Contrato", "Enlace del Contrato"),
+}
 
 
 # Función de validación para Licencias TI (con integridad referencial)
-def validate_licencias(df, db):
-    errors = []
-    warnings = []
-    # Obtener datos de referencia
-    proveedores_validos = set(db.obtener_proveedores())
-    aplicaciones_validas = set(db.obtener_aplicaciones())
-    usuarios_validos = {str(u['email']).lower() for u in db.obtener_usuarios()}
-    # Listas de valores permitidos
-    paises_permitidos = ['Colombia', 'Perú', 'Chile', 'tranversal']
-    tipo_lic_permitidos = ['Hardware', 'Software', 'Soporte', 'Nube']
-    tipo_vigencia_permitidos = ['Activo', 'Por Renovar', 'Por vencer', 'Vencido', 'Inactivo']
-    tipo_usuario_permitidos = ['Equipos de Computo', 'Celulares', 'Personas', 'Cuentas']
-    tipo_entorno_permitidos = ['Producción', 'Pruebas', 'Certificación', 'Todos los Anteriores', 'No Aplica']
-    estado_permitidos = ['Vigente', 'Vencida', 'Finalizada']
-    moneda_permitidos = ['USD', 'UF', 'COP', 'CLP', 'PEN', 'EUR', 'Varias monedas']
-    for idx, row in df.iterrows():    
+def validate_licencias(df, catalogo=None):
+    errors, warnings = [], []
+    # Valores de referencia del esquema (ver catalogos.py)
+    catalogo = catalogo if catalogo is not None else catalogos.catalogo("Licencias TI")
+    aplicaciones_validas = catalogos.conjunto_normalizado(catalogo.get("aplicaciones", []))
+    usuarios_validos = {str(u).strip().lower() for u in catalogo.get("responsables", [])}
+    paises_permitidos = catalogos.conjunto_normalizado(catalogo.get("paises", []))
+    columns = _resolve_columns(df, LICENCIAS_FIELDS)
+    expected = [k for k in LICENCIAS_FIELDS
+                if not (k == "producto" and not aplicaciones_validas)
+                and not (k == "pais" and not paises_permitidos)]
+    warnings += _missing_column_warnings(columns, LICENCIAS_FIELDS, expected)
+
+    for idx, row in df.iterrows():
         # Validar Producto asociado
-        if pd.notna(row.get('Producto asociado')):
-            if row['Producto asociado'] not in aplicaciones_validas:
-                warnings.append(f"Fila {idx}: Producto asociado '{row['Producto asociado']}' no existe en aplicaciones")
+        producto = _cell(row, columns, "producto")
+        if aplicaciones_validas and _present(producto) and _norm(producto) not in aplicaciones_validas:
+            warnings.append(f"Fila {idx}: Producto asociado '{producto}' no existe en aplicaciones")
         # Validar Responsable/Correo
-        if pd.notna(row.get('Responsable / Correo')):
-            correo = str(row['Responsable / Correo']).strip()
-            email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
-            if not re.match(email_pattern, correo):
+        responsable = _cell(row, columns, "responsable")
+        if _present(responsable):
+            correo = _text(responsable)
+            if not EMAIL_RE.match(correo):
                 warnings.append(f"Fila {idx}: Formato de correo inválido: {correo}")
-            elif correo.lower() not in usuarios_validos:
+            elif usuarios_validos and correo.lower() not in usuarios_validos:
                 warnings.append(f"Fila {idx}: Responsable '{correo}' no existe en usuarios")
-        # Validar País
-        if pd.notna(row.get('Pais')) and row['Pais'] not in paises_permitidos:
-            errors.append(f"Fila {idx}: País '{row['Pais']}' no permitido")
+        _check_pais(row, idx, columns, paises_permitidos, errors)
         # Validar cantidades
-        total = _num(row, 'Cantidad Total')
-        asignadas = _num(row, 'Cantidad Asignadas')
-        disponible = _num(row, 'Cantidad Disponible')
+        total = _num(row, columns.get("total"))
+        asignadas = _num(row, columns.get("asignadas"))
+        disponible = _num(row, columns.get("disponible"))
         if total is not None and total < 0:
             errors.append(f"Fila {idx}: Cantidad Total no puede ser negativa")
         if asignadas is not None and asignadas < 0:
@@ -59,96 +105,102 @@ def validate_licencias(df, db):
             disponible_esperado = total - asignadas
             if disponible is not None and abs(disponible - disponible_esperado) > 0.01:
                 warnings.append(f"Fila {idx}: Cantidad Disponible ({disponible:g}) no coincide con cálculo ({disponible_esperado:g})")
-        # Validar fechas
-        if all(pd.notna(row.get(col)) for col in ['Fecha Compra', 'Fecha Vencimiento']):
-            try:
-                fecha_compra = pd.to_datetime(row['Fecha Compra'])
-                fecha_vencimiento = pd.to_datetime(row['Fecha Vencimiento'])
-                if fecha_compra > fecha_vencimiento:
-                    errors.append(f"Fila {idx}: Fecha Compra es posterior a Fecha Vencimiento")
-            except (ValueError, TypeError):
-                warnings.append(f"Fila {idx}: Formato de fecha inválido")
-        # Validar URL
-        if pd.notna(row.get('Enlace Contrato')):
-            url_pattern = r'^https?://(?:[-\w.]|(?:%[\da-fA-F]{2}))+'
-            if not re.match(url_pattern, str(row['Enlace Contrato'])):
-                warnings.append(f"Fila {idx}: URL inválida: {row['Enlace Contrato']}")
+        _check_dates(row, idx, columns, "fecha_compra", "fecha_vencimiento", "Fecha Compra", errors, warnings)
+        _check_url(row, idx, columns, "Enlace Contrato", warnings)
     return errors, warnings
- 
+
+
+DOMINIOS_FIELDS = {
+    "dominio": ("Dominio",),
+    "activo": ("Activo Asociado",),
+    "responsable": ("Responsable TI", "Responsable"),
+    "pais": ("Pais", "País"),
+    "fecha_inicio": ("Fecha Inicio / Vencimiento", "Fecha Inicio", "Fecha de Inicio"),
+    "fecha_vencimiento": ("Fecha Vencimiento", "Fecha de Vencimiento"),
+}
+
+
 # Función de validación para Dominios
-def validate_dominios(df, db):
-    errors = []
-    warnings = []
-    proveedores_validos = set(db.obtener_proveedores())
-    aplicaciones_validas = set(db.obtener_aplicaciones())
-    usuarios_validos = {u['email'] for u in db.obtener_usuarios()}
-    paises_permitidos = ['Colombia', 'Perú', 'Chile']
-    tipo_vigencia_permitidos = ['Anual', 'semestral', 'Mensual']
-    entorno_permitidos = ['Producción', 'Pruebas', 'Certificación', 'Todos los Anteriores', 'No Aplica']
-    estado_permitidos = ['Activo', 'Por Renovar', 'Por vencer', 'Vencido', 'Inactivo']
+def validate_dominios(df, catalogo=None):
+    errors, warnings = [], []
+    catalogo = catalogo if catalogo is not None else catalogos.catalogo("Dominios")
+    aplicaciones_validas = catalogos.conjunto_normalizado(catalogo.get("aplicaciones", []))
+    usuarios_validos = catalogos.conjunto_normalizado(catalogo.get("responsables", []))
+    paises_permitidos = catalogos.conjunto_normalizado(catalogo.get("paises", []))
+    columns = _resolve_columns(df, DOMINIOS_FIELDS)
+    expected = [k for k in DOMINIOS_FIELDS
+                if not (k == "activo" and not aplicaciones_validas)
+                and not (k == "responsable" and not usuarios_validos)
+                and not (k == "pais" and not paises_permitidos)]
+    warnings += _missing_column_warnings(columns, DOMINIOS_FIELDS, expected)
+
     for idx, row in df.iterrows():
         # Validar dominio
-        if pd.notna(row.get('Dominio')):
-            domain_pattern = r'^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$'
-            if not re.match(domain_pattern, str(row['Dominio'])):
-                errors.append(f"Fila {idx}: Formato de dominio inválido: {row['Dominio']}")
+        dominio = _cell(row, columns, "dominio")
+        if _present(dominio) and not DOMAIN_RE.match(_text(dominio)):
+            errors.append(f"Fila {idx}: Formato de dominio inválido: {dominio}")
         # Validar activo asociado
-        if pd.notna(row.get('Activo Asociado')):
-            if row['Activo Asociado'] not in aplicaciones_validas:
-                warnings.append(f"Fila {idx}: Activo Asociado '{row['Activo Asociado']}' no existe")
+        activo = _cell(row, columns, "activo")
+        if aplicaciones_validas and _present(activo) and _norm(activo) not in aplicaciones_validas:
+            warnings.append(f"Fila {idx}: Activo Asociado '{activo}' no existe")
         # Validar responsable
-        if pd.notna(row.get('Responsable TI')):
-            if row['Responsable TI'] not in usuarios_validos:
-                warnings.append(f"Fila {idx}: Responsable TI '{row['Responsable TI']}' no existe")
-        # Validar país
-        if pd.notna(row.get('Pais')) and row['Pais'] not in paises_permitidos:
-            errors.append(f"Fila {idx}: País '{row['Pais']}' no permitido")
-        # Validar fechas
-        if all(pd.notna(row.get(col)) for col in ['Fecha Inicio / Vencimiento', 'Fecha Vencimiento']):
-            try:
-                fecha_inicio = pd.to_datetime(row['Fecha Inicio / Vencimiento'])
-                fecha_vencimiento = pd.to_datetime(row['Fecha Vencimiento'])
-                if fecha_inicio > fecha_vencimiento:
-                    errors.append(f"Fila {idx}: Fecha Inicio es posterior a Fecha Vencimiento")
-            except (ValueError, TypeError):
-                warnings.append(f"Fila {idx}: Formato de fecha inválido")
+        responsable = _cell(row, columns, "responsable")
+        if usuarios_validos and _present(responsable) and _norm(responsable) not in usuarios_validos:
+            warnings.append(f"Fila {idx}: Responsable TI '{responsable}' no existe")
+        _check_pais(row, idx, columns, paises_permitidos, errors)
+        _check_dates(row, idx, columns, "fecha_inicio", "fecha_vencimiento", "Fecha Inicio", errors, warnings)
     return errors, warnings
- 
+
+
+CERTIFICADOS_FIELDS = {
+    "activo": ("Activo asociado",),
+    "tipo": ("Tipo de Certificado", "Tipo Certificado"),
+    "estado": ("Estado",),
+    "fecha_vencimiento": ("Fecha Vencimiento", "Fecha de Vencimiento"),
+    "dias": ("Dias Restantes", "Días Restantes"),
+    "enlace": ("Enlace Certificado", "Enlace del Certificado"),
+}
+
+
 # Función de validación para Certificados
-def validate_certificados(df, db):
-    errors = []
-    warnings = []
-    aplicaciones_validas = set(db.obtener_aplicaciones())
-    tipo_certificado_permitidos = ['OV', 'EV', 'Firma Digital', 'Interno']
-    tipo_vigencia_permitidos = ['Anual', 'Mensual', 'Vitalicia']
-    estado_permitidos = ['Activo', 'Por Renovar', 'Por vencer', 'Vencido', 'Inactivo']
+def validate_certificados(df, catalogo=None):
+    errors, warnings = [], []
+    catalogo = catalogo if catalogo is not None else catalogos.catalogo("Certificados")
+    aplicaciones_validas = catalogos.conjunto_normalizado(catalogo.get("aplicaciones", []))
+    tipo_certificado_permitidos = catalogos.conjunto_normalizado(catalogo.get("tipos_certificado", []))
+    estado_permitidos = catalogos.conjunto_normalizado(catalogo.get("estados", []))
+    columns = _resolve_columns(df, CERTIFICADOS_FIELDS)
+    expected = [k for k in CERTIFICADOS_FIELDS
+                if not (k == "activo" and not aplicaciones_validas)
+                and not (k == "tipo" and not tipo_certificado_permitidos)
+                and not (k == "estado" and not estado_permitidos)]
+    warnings += _missing_column_warnings(columns, CERTIFICADOS_FIELDS, expected)
     today = datetime.now().date()
+
     for idx, row in df.iterrows():
         # Validar activo asociado
-        if pd.notna(row.get('Activo asociado')):
-            if row['Activo asociado'] not in aplicaciones_validas:
-                warnings.append(f"Fila {idx}: Activo asociado '{row['Activo asociado']}' no existe")
+        activo = _cell(row, columns, "activo")
+        if aplicaciones_validas and _present(activo) and _norm(activo) not in aplicaciones_validas:
+            warnings.append(f"Fila {idx}: Activo asociado '{activo}' no existe")
         # Validar tipo de certificado
-        if pd.notna(row.get('Tipo de Certificado')) and row['Tipo de Certificado'] not in tipo_certificado_permitidos:
-            errors.append(f"Fila {idx}: Tipo de Certificado '{row['Tipo de Certificado']}' no permitido")
+        tipo = _cell(row, columns, "tipo")
+        if tipo_certificado_permitidos and _present(tipo) and _norm(tipo) not in tipo_certificado_permitidos:
+            errors.append(f"Fila {idx}: Tipo de Certificado '{tipo}' no permitido")
         # Validar estado
-        if pd.notna(row.get('Estado')) and row['Estado'] not in estado_permitidos:
-            errors.append(f"Fila {idx}: Estado '{row['Estado']}' no permitido")
+        estado = _cell(row, columns, "estado")
+        if estado_permitidos and _present(estado) and _norm(estado) not in estado_permitidos:
+            errors.append(f"Fila {idx}: Estado '{estado}' no permitido")
         # Calcular días restantes
-        if pd.notna(row.get('Fecha Vencimiento')):
+        vencimiento = _cell(row, columns, "fecha_vencimiento")
+        if _present(vencimiento):
             try:
-                fecha_vencimiento = pd.to_datetime(row['Fecha Vencimiento']).date()
-                dias_restantes = (fecha_vencimiento - today).days
-                dias_archivo = _num(row, 'Dias Restantes')
+                dias_restantes = (pd.to_datetime(vencimiento).date() - today).days
+                dias_archivo = _num(row, columns.get("dias"))
                 if dias_archivo is not None and abs(dias_archivo - dias_restantes) > 1:
                     warnings.append(f"Fila {idx}: Días Restantes ({dias_archivo:g}) no coincide con cálculo ({dias_restantes})")
             except (ValueError, TypeError):
                 warnings.append(f"Fila {idx}: Formato de fecha inválido en Fecha Vencimiento")
-        # Validar URL
-        if pd.notna(row.get('Enlace Certificado')):
-            url_pattern = r'^https?://(?:[-\w.]|(?:%[\da-fA-F]{2}))+'
-            if not re.match(url_pattern, str(row['Enlace Certificado'])):
-                warnings.append(f"Fila {idx}: URL inválida en Enlace Certificado")
+        _check_url(row, idx, columns, "Enlace Certificado", warnings)
     return errors, warnings
 
 
@@ -171,40 +223,14 @@ CUENTAS_FIELDS = {
 }
 
 CUENTAS_WEIGHTS = {"alto": 0.40, "medio": 0.35, "bajo": 0.25}
-CUENTAS_ENUMS = {
-    "estado": {"ACTIVO", "INACTIVO", "SUSPENDIDO", "RETIRADO"},
-    "novedad": {"CREACION", "MODIFICACION", "RETIRO", "SIN NOVEDAD"},
-    "criticidad": {"ALTA", "MEDIA", "BAJA", "CRITICA"},
-    "cia": {"ALTO", "MEDIO", "BAJO", "1", "2", "3"},
-}
-CUENTAS_TICKET_RE = re.compile(r"^TK-[0-9]{6,}$", re.IGNORECASE)
+CUENTAS_ENUMS = catalogos.enums("Cuentas", ["estado", "novedad", "criticidad", "cia"])
+CUENTAS_TICKET_RE = TICKET_RE
 CUENTAS_USUARIO_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
-CUENTAS_COUNTRIES = {"CO", "COL", "COLOMBIA", "PA", "PANAMA", "PE", "PER", "PERU", "PERÚ",
-                     "CL", "CHL", "CHILE", "MX", "MEX", "MEXICO", "MÉXICO", "US", "USA", "ESTADOS UNIDOS"}
-
-
-def _canonical(value):
-    text = unicodedata.normalize("NFKD", str(value)).encode("ascii", "ignore").decode()
-    return re.sub(r"[^a-z0-9]+", "", text.lower())
+CUENTAS_COUNTRIES = catalogos.conjunto("Cuentas", "paises")
 
 
 def _cuentas_columns(df):
-    by_name = {_canonical(c): c for c in df.columns}
-    found = {}
-    for key, alternatives in CUENTAS_FIELDS.items():
-        for alternative in alternatives:
-            if _canonical(alternative) in by_name:
-                found[key] = by_name[_canonical(alternative)]
-                break
-    return found
-
-
-def _present(value):
-    return pd.notna(value) and str(value).strip() != ""
-
-
-def _text(value):
-    return str(value).strip()
+    return _resolve_columns(df, CUENTAS_FIELDS)
 
 
 def _valid_boolean_or_mask(value):
@@ -214,14 +240,14 @@ def _valid_boolean_or_mask(value):
 
 
 def _valid_cia(value):
-    return _text(value).upper() in CUENTAS_ENUMS["cia"]
+    return _norm(value) in CUENTAS_ENUMS["cia"]
 
 
 def _add_missing(errors, row_idx, label):
     errors.append(f"Fila {row_idx}: {label} es obligatorio para el esquema Cuentas")
 
 
-def validate_cuentas(df, db=None):
+def validate_cuentas(df, catalogo=None):
     """Valida cuentas por criticidad y devuelve errores y advertencias."""
     errors, warnings = [], []
     columns = _cuentas_columns(df)
@@ -239,7 +265,7 @@ def validate_cuentas(df, db=None):
     for idx, row in df.iterrows():
         nombre = row[columns["nombre"]]
         usuario = row[columns["usuario"]]
-        estado = _text(row[columns["estado"]]).upper() if _present(row[columns["estado"]]) else ""
+        estado = _norm(row[columns["estado"]]) if _present(row[columns["estado"]]) else ""
 
         if not _present(nombre):
             _add_missing(errors, idx, "Nombre cuenta")
@@ -270,13 +296,13 @@ def validate_cuentas(df, db=None):
             elif _present(value) and not CUENTAS_TICKET_RE.fullmatch(_text(value)):
                 errors.append(f"Fila {idx}: {label} debe cumplir el patrón TK-000000")
 
-        if "novedad" in columns and _present(row[columns["novedad"]]) and _text(row[columns["novedad"]]).upper() not in CUENTAS_ENUMS["novedad"]:
+        if "novedad" in columns and _present(row[columns["novedad"]]) and _norm(row[columns["novedad"]]) not in CUENTAS_ENUMS["novedad"]:
             warnings.append(f"Fila {idx}: Novedad '{row[columns['novedad']]}' no está permitida")
-        if "criticidad" in columns and _present(row[columns["criticidad"]]) and _text(row[columns["criticidad"]]).upper() not in CUENTAS_ENUMS["criticidad"]:
+        if "criticidad" in columns and _present(row[columns["criticidad"]]) and _norm(row[columns["criticidad"]]) not in CUENTAS_ENUMS["criticidad"]:
             warnings.append(f"Fila {idx}: Criticidad SI '{row[columns['criticidad']]}' no está permitida")
         if "datos_personales" in columns and _present(row[columns["datos_personales"]]) and not _valid_boolean_or_mask(row[columns["datos_personales"]]):
             warnings.append(f"Fila {idx}: Datos Personales debe ser lógico o una máscara de protección válida")
-        if "pais" in columns and _present(row[columns["pais"]]) and _text(row[columns["pais"]]).upper() not in CUENTAS_COUNTRIES:
+        if "pais" in columns and _present(row[columns["pais"]]) and _norm(row[columns["pais"]]) not in CUENTAS_COUNTRIES:
             warnings.append(f"Fila {idx}: País '{row[columns['pais']]}' no corresponde a un código o catálogo válido")
         if "password" in columns and _present(row[columns["password"]]) and len(_text(row[columns["password"]])) < 8:
             warnings.append(f"Fila {idx}: Password Inicial debe tener al menos 8 caracteres")
@@ -291,15 +317,23 @@ def validate_cuentas(df, db=None):
         "medio": [("ticket_creacion", 0.0), ("ticket_retiro", 0.0), ("novedad", 0.0), ("criticidad", 0.02), ("datos_personales", 0.05)],
         "bajo": [("pais", 0.10), ("password", 1.0), ("descripcion", 0.20), ("usuario_2026", 0.15), ("disponibilidad", 0.10), ("confidencialidad", 0.10), ("integridad", 0.10)],
     }
+    required = _cuentas_required(df, columns)
     for group, fields in groups.items():
         for key, tolerance in fields:
             if key not in columns or df.empty:
                 continue
-            null_ratio = (~df[columns[key]].map(_present)).mean()
+            null_ratio = _null_ratio(df, columns, [key], required)
             if null_ratio > tolerance:
                 target = errors if group == "alto" or (group == "medio" and key in {"ticket_creacion", "ticket_retiro"}) else warnings
-                target.append(f"Columna {columns[key]}: porcentaje de nulos {null_ratio:.1%} supera la tolerancia de {tolerance:.0%}")
+                scope = " (en las filas donde es obligatorio)" if key in required else ""
+                target.append(f"Columna {columns[key]}: porcentaje de nulos {null_ratio:.1%}{scope} supera la tolerancia de {tolerance:.0%}")
     return errors, warnings
+
+
+def _cuentas_required(df, columns):
+    """Filas en que cada ticket es obligatorio: el de retiro solo para RETIRADO."""
+    estado = _normalized_column(df, columns, "estado")
+    return {"ticket_creacion": estado != "RETIRADO", "ticket_retiro": estado == "RETIRADO"}
 
 
 def cuentas_quality_score(df):
@@ -312,14 +346,14 @@ def cuentas_quality_score(df):
         "medio": ["ticket_creacion", "ticket_retiro", "novedad", "criticidad", "datos_personales"],
         "bajo": ["pais", "password", "descripcion", "usuario_2026", "disponibilidad", "confidencialidad", "integridad"],
     }
+    required = _cuentas_required(df, columns)
     scores = []
     for group, fields in groups.items():
         field_scores = []
         for key in fields:
             if key not in columns:
                 continue
-            present = df[columns[key]].map(_present)
-            field_scores.append(float(present.mean()) * 100)
+            field_scores.append((1 - _null_ratio(df, columns, [key], required)) * 100)
         if field_scores:
             scores.append(CUENTAS_WEIGHTS[group] * (sum(field_scores) / len(field_scores)))
     return round(sum(scores), 2) if scores else 0.0
@@ -356,24 +390,14 @@ USUARIO_FIELDS = {
     "notas_contacto": ("Notas de Contacto", "Notas Contacto"),
     "descripcion": ("Descripción", "Descripcion"),
 }
-USUARIO_ENUMS = {
-    "estado": {"ACTIVO", "INACTIVO", "SUSPENDIDO", "RETIRADO"},
-    "tipo_identificacion": {"CC", "CE", "PASAPORTE", "NIT", "PEP"},
-}
-USUARIO_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
-USUARIO_TICKET_RE = re.compile(r"^TK-[0-9]{6,}$", re.IGNORECASE)
+USUARIO_ENUMS = catalogos.enums("Usuario", ["estado", "tipo_identificacion"])
+USUARIO_EMAIL_RE = EMAIL_RE
+USUARIO_TICKET_RE = TICKET_RE
 USUARIO_PHONE_RE = re.compile(r"^\+?[0-9]+$")
 
 
 def _usuario_columns(df):
-    by_name = {_canonical(c): c for c in df.columns}
-    found = {}
-    for key, alternatives in USUARIO_FIELDS.items():
-        for alternative in alternatives:
-            if _canonical(alternative) in by_name:
-                found[key] = by_name[_canonical(alternative)]
-                break
-    return found
+    return _resolve_columns(df, USUARIO_FIELDS)
 
 
 def _usuario_text_valid(value):
@@ -392,7 +416,17 @@ def _usuario_optional_value_valid(key, value):
     return isinstance(value, (str, int, float, bool))
 
 
-def validate_usuario(df, db=None):
+def _usuario_required(df, columns):
+    """Filas en que cada campo condicional del nivel medio es obligatorio."""
+    state = _normalized_column(df, columns, "estado")
+    required = {"ticket_ingreso": state.isin({"ACTIVO", "INACTIVO", "SUSPENDIDO"}),
+                "ticket_retiro": state == "RETIRADO"}
+    for key in ("gerencia", "cargo", "tipo_cargo", "lider", "grupo", "grupo_jira", "tipo_usuario", "critico"):
+        required[key] = state == "ACTIVO"
+    return required
+
+
+def validate_usuario(df, catalogo=None):
     """Valida el esquema Usuario en tres niveles de criticidad."""
     errors, warnings = [], []
     columns = _usuario_columns(df)
@@ -405,7 +439,7 @@ def validate_usuario(df, db=None):
 
     for idx, row in df.iterrows():
         values = {key: row[columns[key]] for key in columns}
-        state = _text(values["estado"]).upper() if _present(values["estado"]) else ""
+        state = _norm(values["estado"]) if _present(values["estado"]) else ""
 
         # Nivel alto: cualquier nulo o formato inválido invalida la fila.
         for key in critical:
@@ -418,7 +452,7 @@ def validate_usuario(df, db=None):
         if _present(values["identificacion"]) and not re.fullmatch(r"[A-Za-z0-9]+", _text(values["identificacion"])):
             errors.append(f"Fila {idx}: Identificación debe ser alfanumérica")
         if _present(values["tipo_identificacion"]):
-            tipo = _text(values["tipo_identificacion"]).upper()
+            tipo = _norm(values["tipo_identificacion"])
             if tipo not in USUARIO_ENUMS["tipo_identificacion"]:
                 errors.append(f"Fila {idx}: Tipo de Identificación '{values['tipo_identificacion']}' no permitido")
 
@@ -446,9 +480,8 @@ def validate_usuario(df, db=None):
 
     # Umbral global de nulos del nivel medio: máximo 5% sobre todos sus campos.
     medium_fields = ["ticket_ingreso", "ticket_retiro", "telefono", "gerencia", "cargo", "tipo_cargo", "lider", "grupo", "grupo_jira", "tipo_usuario", "critico"]
-    available_medium = [columns[key] for key in medium_fields if key in columns]
-    if available_medium:
-        null_ratio = (~df[available_medium].map(_present)).to_numpy().mean()
+    if any(key in columns for key in medium_fields):
+        null_ratio = _null_ratio(df, columns, medium_fields, _usuario_required(df, columns))
         if null_ratio > 0.05:
             warnings.append(f"Nivel Medio: porcentaje global de nulos {null_ratio:.1%} supera el máximo permitido de 5%")
 
@@ -487,15 +520,15 @@ def usuario_quality_score(df):
             if not _present(value):
                 return False
             if key == "estado":
-                return _text(value).upper() in USUARIO_ENUMS["estado"]
+                return _norm(value) in USUARIO_ENUMS["estado"]
             if key == "email":
                 return bool(USUARIO_EMAIL_RE.fullmatch(_text(value)))
             if key == "identificacion":
                 return bool(re.fullmatch(r"[A-Za-z0-9]+", _text(value)))
             if key == "tipo_identificacion":
-                return _text(value).upper() in USUARIO_ENUMS["tipo_identificacion"]
+                return _norm(value) in USUARIO_ENUMS["tipo_identificacion"]
             return True
-        state = _text(row[columns["estado"]]).upper() if "estado" in columns and _present(row[columns["estado"]]) else ""
+        state = _norm(row[columns["estado"]]) if "estado" in columns and _present(row[columns["estado"]]) else ""
         if key == "ticket_ingreso":
             return not state in {"ACTIVO", "INACTIVO", "SUSPENDIDO"} if not _present(value) else bool(USUARIO_TICKET_RE.fullmatch(_text(value)))
         if key == "ticket_retiro":
@@ -569,24 +602,14 @@ INFRA_FIELDS = {
     "licencia": ("Licencia",),
     "certificados": ("Certificados",),
 }
-INFRA_ENUMS = {
-    "ambiente": {"PRODUCCION", "DESARROLLO", "PRUEBAS", "STAGING"},
-    "estado": {"ACTIVO", "INACTIVO", "MANTENIMIENTO", "RETIRADO"},
-    "cia": {"ALTA", "MEDIA", "BAJA", "CRITICA", "SI", "NO"},
-}
+INFRA_ENUMS = catalogos.enums("Infraestructura", ["ambiente", "estado", "cia"])
 INFRA_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
-INFRA_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# Acepta «2025-01-31» y también «2025-01-31 00:00:00» (fecha exportada con hora).
+INFRA_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2})?$")
 
 
 def _infra_columns(df):
-    by_name = {_canonical(c): c for c in df.columns}
-    found = {}
-    for key, alternatives in INFRA_FIELDS.items():
-        for alternative in alternatives:
-            if _canonical(alternative) in by_name:
-                found[key] = by_name[_canonical(alternative)]
-                break
-    return found
+    return _resolve_columns(df, INFRA_FIELDS)
 
 
 def _infra_number(value):
@@ -597,16 +620,29 @@ def _infra_number(value):
 
 
 def _infra_date(value):
+    # Si la columna se tipó como Fecha en el paso de esquema, ya llega como fecha.
+    if isinstance(value, (datetime, date)):
+        return not pd.isna(value)
     if not _present(value) or not INFRA_DATE_RE.fullmatch(_text(value)):
         return False
     try:
-        datetime.strptime(_text(value), "%Y-%m-%d")
+        datetime.strptime(_text(value)[:10], "%Y-%m-%d")
         return True
     except ValueError:
         return False
 
 
-def validate_infraestructura(df, db=None):
+def _infra_required(df, columns):
+    """Las fechas de soporte y de parchado solo son obligatorias si el servidor
+    tiene soporte o su SO es parchable. Sin esas columnas se exigen siempre."""
+    required = {}
+    for flag, key in (("soporte", "vencimiento_soporte"), ("parchable", "ultimo_parchado")):
+        if flag in columns:
+            required[key] = _normalized_column(df, columns, flag) == "SI"
+    return required
+
+
+def validate_infraestructura(df, catalogo=None):
     """Valida servidores de infraestructura por criticidad."""
     errors, warnings = [], []
     columns = _infra_columns(df)
@@ -620,8 +656,8 @@ def validate_infraestructura(df, db=None):
     for idx, row in df.iterrows():
         values = {key: row[columns[key]] for key in columns}
         hostname = _text(values["hostname"]) if _present(values["hostname"]) else ""
-        state = _text(values["estado"]).upper() if _present(values["estado"]) else ""
-        environment = _text(values["ambiente"]).upper() if _present(values["ambiente"]) else ""
+        state = _norm(values["estado"]) if _present(values["estado"]) else ""
+        environment = _norm(values["ambiente"]) if _present(values["ambiente"]) else ""
 
         # Nivel alto: cualquier nulo o formato inválido invalida el servidor.
         for key in critical:
@@ -648,14 +684,14 @@ def validate_infraestructura(df, db=None):
         for key in ("antivirus", "agentes"):
             if key in columns and not _present(values[key]):
                 warnings.append(f"Fila {idx}: {INFRA_FIELDS[key][0]} no puede estar vacío")
-        if "soporte" in columns and _text(values["soporte"]).upper() in {"SI", "SÍ"}:
+        if "soporte" in columns and _norm(values["soporte"]) == "SI":
             if "vencimiento_soporte" not in columns or not _infra_date(values.get("vencimiento_soporte")):
                 warnings.append(f"Fila {idx}: Fecha Vencimiento Soporte es obligatoria y debe usar YYYY-MM-DD")
-        if "parchable" in columns and _text(values["parchable"]).upper() in {"SI", "SÍ"}:
+        if "parchable" in columns and _norm(values["parchable"]) == "SI":
             if "ultimo_parchado" not in columns or not _infra_date(values.get("ultimo_parchado")):
                 warnings.append(f"Fila {idx}: Fecha Último Parchado debe usar YYYY-MM-DD cuando SO Parchable es SÍ")
         for key in ("integridad", "disponibilidad", "confidencialidad", "criticidad", "obsolescencia"):
-            if key in columns and _present(values[key]) and _text(values[key]).upper() not in INFRA_ENUMS["cia"]:
+            if key in columns and _present(values[key]) and _norm(values[key]) not in INFRA_ENUMS["cia"]:
                 warnings.append(f"Fila {idx}: {INFRA_FIELDS[key][0]} tiene un valor no permitido")
         medium_text = ("proveedor", "area", "custodio", "empresa", "tipo_servidor", "segmento", "aplicacion", "lider", "novedad", "os_build", "tickets")
         for key in medium_text:
@@ -664,7 +700,7 @@ def validate_infraestructura(df, db=None):
 
         # Nivel bajo: nomenclatura y relaciones solo cuando tienen valor.
         if "nombre_cmdb" in columns and _present(values["nombre_cmdb"]):
-            server_type = _text(values.get("tipo_servidor", "")).upper()
+            server_type = _norm(values.get("tipo_servidor", ""))
             prefix = "SF_" if "FIS" in server_type else "SV_" if "VIR" in server_type else None
             if prefix and not _text(values["nombre_cmdb"]).upper().startswith(prefix):
                 warnings.append(f"Fila {idx}: Nombre CMDB debe iniciar con {prefix} para el tipo de servidor indicado")
@@ -678,7 +714,7 @@ def validate_infraestructura(df, db=None):
     medium_fields = [key for key in ("cpu", "discos", "espacio", "ram", "mac", "antivirus", "agentes", "vencimiento_soporte", "ultimo_parchado", "integridad", "disponibilidad", "confidencialidad", "criticidad", "obsolescencia", "proveedor", "area", "custodio", "empresa", "tipo_servidor", "segmento", "aplicacion", "lider", "novedad", "os_build", "tickets") if key in columns]
     low_fields = [key for key in ("nombre_cmdb", "rack", "ubicacion", "dns", "rol", "servicios_negocio", "cluster", "virtualizador", "cambio", "servidor_fisico", "licencia", "certificados") if key in columns]
     if medium_fields:
-        null_ratio = (~df[[columns[key] for key in medium_fields]].map(_present)).to_numpy().mean()
+        null_ratio = _null_ratio(df, columns, medium_fields, _infra_required(df, columns))
         if null_ratio > 0.05:
             warnings.append(f"Nivel Medio: porcentaje global de nulos {null_ratio:.1%} supera el máximo permitido de 5%")
     if low_fields:
@@ -697,12 +733,13 @@ def infraestructura_quality_score(df):
     medium = ["cpu", "discos", "espacio", "ram", "mac", "antivirus", "agentes", "vencimiento_soporte", "ultimo_parchado", "integridad", "disponibilidad", "confidencialidad", "criticidad", "obsolescencia", "proveedor", "area", "custodio", "empresa", "tipo_servidor", "segmento", "aplicacion", "lider", "novedad", "os_build", "tickets"]
     low = ["nombre_cmdb", "rack", "ubicacion", "dns", "rol", "servicios_negocio", "cluster", "virtualizador", "cambio", "servidor_fisico", "licencia", "certificados"]
 
+    required = _infra_required(df, columns)
+
     def completeness(fields):
-        available = [columns[key] for key in fields if key in columns]
-        if not available:
+        missing, total = _null_counts(df, columns, fields, required)
+        if not any(key in columns for key in fields):
             return 0.0
-        present = df[available].apply(lambda column: column.map(_present))
-        return float(present.to_numpy().mean() * 100)
+        return 100.0 if not total else (1 - missing / total) * 100
 
     return round(0.50 * completeness(critical) + 0.35 * completeness(medium) + 0.15 * completeness(low), 2)
 
@@ -715,11 +752,20 @@ VALIDADORES = {
     "Usuario": validate_usuario,
     "Infraestructura": validate_infraestructura,
 }
+# Esquemas CMDB declarativos (reglas_cmdb.py).
+for _nombre, _esquema in reglas_cmdb.ESQUEMAS.items():
+    VALIDADORES[_nombre] = (lambda e: lambda df, catalogo=None: reglas_cmdb.validar(e, df, catalogo))(_esquema)
+
+# Esquemas con score propio y clasificación del archivo (Alto/Medio/Bajo).
+ESQUEMAS_CON_SCORE = {"Cuentas", "Usuario", "Infraestructura", *reglas_cmdb.ESQUEMAS}
 
 
-def run_validation(esquema, df, db):
+def run_validation(esquema, df, catalogo=None):
+    """Aplica las reglas del esquema. Si no se pasa catálogo, usa el de catalogos.py."""
     validator = VALIDADORES.get(esquema)
-    return validator(df, db) if validator else ([], [])
+    if not validator:
+        return [], []
+    return validator(df, catalogo if catalogo is not None else catalogos.catalogo(esquema))
 
 
 def validation_quality_score(esquema, df):
@@ -729,4 +775,6 @@ def validation_quality_score(esquema, df):
         return usuario_quality_score(df)
     if esquema == "Infraestructura":
         return infraestructura_quality_score(df)
+    if esquema in reglas_cmdb.ESQUEMAS:
+        return reglas_cmdb.puntaje(reglas_cmdb.ESQUEMAS[esquema], df)
     return None

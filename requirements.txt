@@ -1,6 +1,12 @@
-pandas>=2.0.0
-numpy>=1.24.0
-openpyxl>=3.1.0
-streamlit>=1.28.0
-plotly>=5.17.0
-xlrd>=2.0.1
+# Dependencias directas de la aplicacion (versiones fijadas y probadas con Python 3.13 x64).
+# El arbol completo, con dependencias transitivas, está en requirements-lock.txt:
+# use ese archivo para instalar en servidores (pip install -r requirements-lock.txt).
+streamlit==1.67.0
+# Pillow es dependencia de streamlit; se fija >=13 porque 12.x tiene CVE conocidos (pip-audit).
+pillow==13.0.0
+pandas==3.0.3
+numpy==2.5.0
+openpyxl==3.1.5
+plotly==6.8.0
+xlrd==2.0.2
+python-dotenv==1.2.2

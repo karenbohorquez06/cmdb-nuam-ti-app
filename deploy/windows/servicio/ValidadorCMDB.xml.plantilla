@@ -1,0 +1,30 @@
+<!--
+  Configuracion del servicio de Windows (WinSW 2.x). El instalador reemplaza los
+  marcadores {{...}} y la copia como <InstallRoot>\service\<ServiceName>.xml.
+-->
+<service>
+  <id>{{SERVICE_NAME}}</id>
+  <name>{{SERVICE_DISPLAY_NAME}}</name>
+  <description>Validador de calidad de datos CMDB (Streamlit). Escucha en 127.0.0.1:{{APP_PORT}} y se publica por IIS.</description>
+  <executable>{{CURRENT}}\.venv\Scripts\python.exe</executable>
+  <arguments>run_server.py</arguments>
+  <workingdirectory>{{CURRENT}}</workingdirectory>
+  <env name="CMDB_ENV_FILE" value="{{ENV_FILE}}" />
+  <env name="PYTHONUTF8" value="1" />
+  <env name="PYTHONUNBUFFERED" value="1" />
+  <env name="PYTHONDONTWRITEBYTECODE" value="1" />
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+  <stoptimeout>20 sec</stoptimeout>
+  <!-- Recuperacion ante fallos: reinicia a los 10 s, 30 s y 60 s; el contador se reinicia cada hora. -->
+  <onfailure action="restart" delay="10 sec" />
+  <onfailure action="restart" delay="30 sec" />
+  <onfailure action="restart" delay="60 sec" />
+  <resetfailure>1 hour</resetfailure>
+  <!-- Salida estandar del proceso, con rotacion por tamano (10 MB, 8 archivos). -->
+  <logpath>{{LOGS}}\servicio</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>8</keepFiles>
+  </log>
+</service>

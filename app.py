@@ -6,17 +6,18 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+import configuracion
 import data_cleaning as dc
 import data_loader as dl
 import schema_mapper as sm
 import diffing
+import seguridad
 from comparator import (ESTADO_ALTA, ESTADO_AYUDA, ESTADO_BAJA, ESTADO_ICONO,
                         ESTADO_MODIFICACION, ESTADO_SIN_CAMBIOS, ESTADOS,
                         CompareOptions, compare_dataframes, compare_positional)
-from database import init_db
 from reporting import generate_profile, to_excel
 from validation_engine import data_quality_score, validate_nulls
-from validators import run_validation, validation_quality_score
+from validators import ESQUEMAS_CON_SCORE, run_validation, validation_quality_score
 from ui.components import (csv_bytes, metric_card, quality_color, quality_gauge,
                            show_error, show_file_warnings, styled, styled_note,
                            table_height)
@@ -31,8 +32,11 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Inicializar base de datos
-db = init_db()
+# Configuración por entorno, logs y control de acceso (ver configuracion.py y seguridad.py)
+AJUSTES = configuracion.actual()
+configuracion.configurar_logs(AJUSTES)
+USUARIO = seguridad.exigir_acceso(AJUSTES)
+
 
 
 inject_css()
@@ -58,7 +62,9 @@ MODO_AYUDA = {
     "Validar archivo único": "Revisa la calidad de un archivo aplicando las reglas del esquema seleccionado.",
     "Limpiar archivo": "Normaliza textos (espacios, caracteres especiales, mayúsculas) respetando correos, códigos y fechas.",
 }
-ESQUEMAS = ["Licencias TI", "Dominios", "Certificados", "Cuentas", "Usuario", "Infraestructura", "General"]
+ESQUEMAS = ["Licencias TI", "Dominios", "Certificados", "Cuentas", "Usuario", "Infraestructura",
+            "Organizaciones", "Proveedores", "Contratos", "Telecomunicaciones",
+            "Seguridad Informática", "General"]
 SLOT_LABEL = {
     "old": "Archivo 1 (anterior)",
     "new": "Archivo 2 (nuevo)",
@@ -255,6 +261,8 @@ def _cambiar_modo():
 
 
 with st.sidebar:
+    if AJUSTES.auth_modo != "none":
+        st.caption(f"Usuario: {USUARIO}")
     st.markdown("### Modo de análisis")
     modos = list(MODOS)
     if "nav_modo" not in ss:
@@ -278,13 +286,6 @@ with st.sidebar:
         if slot in ss.files:
             st.caption(f"{SLOT_LABEL[slot]}: {ss.files[slot]['name']}")
     st.button("↺ Reiniciar asistente", on_click=restart, width="stretch")
-    st.markdown("---")
-    with st.expander("Histórico de Validaciones", expanded=False):
-        historico = db.obtener_historicos(5)
-        if not historico.empty:
-            st.dataframe(historico[['fecha_validacion', 'esquema', 'score_calidad']], width="stretch")
-        else:
-            st.caption("Aún no hay resultados guardados.")
 
 render_stepper()
 
@@ -310,6 +311,8 @@ def render_slot(slot):
             show_error(exc)
             return False, "cargue un archivo con formato soportado."
         ss.files[slot] = {"name": up.name, "data": up.getvalue()}
+        seguridad.auditar("archivo_cargado", archivo=up.name, bytes=len(ss.files[slot]["data"]),
+                          espacio=SLOT_LABEL.get(slot, slot))
         ss.opts[slot] = dict(DEFAULT_OPTS)
         st.rerun()
 
@@ -547,7 +550,10 @@ def issues_to_frame(errors, warnings):
 
 def render_validation(df, key_prefix):
     esquema = ss.cfg["esquema"]
-    errors, warnings = run_validation(esquema, df, db)
+    errors, warnings = run_validation(esquema, df)
+    seguridad.auditar_una_vez(("validacion", key_prefix, esquema, len(df), len(errors), len(warnings)),
+                              "validacion", esquema=esquema, filas=len(df), errores=len(errors),
+                              advertencias=len(warnings))
     if esquema == "General":
         st.caption("Esquema «General»: no se aplican reglas de negocio, solo métricas de calidad.")
     if not errors and not warnings:
@@ -1070,39 +1076,42 @@ def comparison_section(old_df, new_df, errors, warnings, score):
             st.plotly_chart(fig, width="stretch", key="pie_distribucion_cambios")
 
     st.divider()
-    d1, d2 = st.columns(2)
-    with d1:
-        hojas = {
-            "Resumen": resumen_stats,
-            "Consolidado": result.consolidated,
-            "Detalle diferencias": result.details,
-            "Modificaciones": result.changed,
-            "Altas": result.added,
-            "Bajas": result.removed,
-            "Repeticiones": result.frecuencias,
-            "Problemas validacion": issues_to_frame(errors, warnings),
-        }
-        if not result.fuzzy.empty:
-            hojas["Coincidencias sugeridas"] = result.fuzzy
-        st.download_button("Descargar reporte completo (Excel)", to_excel(hojas),
-                           "reporte_comparacion.xlsx",
-                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                           key="dl_report", on_click="ignore", width="stretch")
-    with d2:
-        if st.button("Guardar resultados en histórico", key="save_historical", width="stretch"):
-            historico_id = db.guardar_historico(
-                esquema=ss.cfg["esquema"],
-                archivo_anterior=ss.files["old"]["name"],
-                archivo_nuevo=ss.files["new"]["name"],
-                score_calidad=score,
-                total_registros=len(new_df),
-                errores_encontrados=len(errors),
-                advertencias=len(warnings),
-                detalles=(f"Clave: {', '.join(keys)}. Altas: {n_altas}, Bajas: {n_bajas}, "
-                          f"Modificaciones: {n_mod}, Sin cambios: {n_igual}, "
-                          f"Inclusión exacta: {inc['cobertura_exacta']}%")
-            )
-            st.success(f"Resultados guardados en histórico (ID: {historico_id})")
+    hojas = {
+        "Resumen": resumen_stats,
+        "Consolidado": result.consolidated,
+        "Detalle diferencias": result.details,
+        "Modificaciones": result.changed,
+        "Altas": result.added,
+        "Bajas": result.removed,
+        "Repeticiones": result.frecuencias,
+        "Problemas validacion": issues_to_frame(errors, warnings),
+    }
+    if not result.fuzzy.empty:
+        hojas["Coincidencias sugeridas"] = result.fuzzy
+    st.download_button("Descargar reporte completo (Excel)", to_excel(hojas),
+                       "reporte_comparacion.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       key="dl_report", on_click="ignore", width="stretch")
+
+
+def _score_de(df):
+    """Score del esquema si lo define; si no, el genérico de celdas completas.
+
+    Se compara contra None a propósito: un score legítimo de 0.0 debe respetarse."""
+    propio = validation_quality_score(ss.cfg["esquema"], df)
+    return data_quality_score(df) if propio is None else propio
+
+
+def seccion(descripcion, funcion, *args, **kwargs):
+    """Ejecuta una sección de los resultados de forma aislada.
+
+    Si falla, se muestra el error indicando qué parte fue y el resto de la
+    página se sigue mostrando, en vez de quedarse en blanco."""
+    try:
+        return funcion(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        show_error(exc, descripcion)
+        return None
 
 
 def step_results():
@@ -1119,29 +1128,34 @@ def step_results():
         if modo == "Comparar archivos":
             old_df, new_df = prepared["old"], prepared["new"]
             st.caption(f"Las reglas del esquema «{ss.cfg['esquema']}» se aplican al Archivo 2 (el más reciente).")
-            errors, warnings = render_validation(new_df, "cmp")
+            errors, warnings = seccion(f"aplicar las reglas del esquema «{ss.cfg['esquema']}»",
+                                       render_validation, new_df, "cmp") or ([], [])
             st.markdown("#### Resumen de Registros")
             c1, c2, c3 = st.columns(3)
-            score = validation_quality_score(ss.cfg["esquema"], new_df) or data_quality_score(new_df)
+            score = seccion("calcular el score de calidad", _score_de, new_df)
+            score = data_quality_score(new_df) if score is None else score
             with c1:
                 metric_card(f"{len(old_df):,}", "Total Archivo 1")
             with c2:
                 metric_card(f"{len(new_df):,}", "Total Archivo 2")
             with c3:
                 metric_card(f"{score:.0f}%", "Calidad Archivo 2", quality_color(score))
-            if ss.cfg["esquema"] in {"Cuentas", "Usuario", "Infraestructura"}:
+            if ss.cfg["esquema"] in ESQUEMAS_CON_SCORE:
                 st.caption(f"Clasificación del archivo: **{quality_status(score)}**.")
-            comparison_section(old_df, new_df, errors, warnings, score)
+            seccion("comparar los archivos", comparison_section,
+                    old_df, new_df, errors, warnings, score)
             with st.expander("Estadísticas de datos del Archivo 2"):
-                render_quality(new_df, "cmp", score_override=score)
+                seccion("calcular las estadísticas", render_quality, new_df, "cmp", score_override=score)
 
         elif modo == "Validar archivo único":
             df = prepared["single"]
-            render_validation(df, "single")
-            score = validation_quality_score(ss.cfg["esquema"], df) or data_quality_score(df)
-            if ss.cfg["esquema"] in {"Cuentas", "Usuario", "Infraestructura"}:
+            seccion(f"aplicar las reglas del esquema «{ss.cfg['esquema']}»",
+                    render_validation, df, "single")
+            score = seccion("calcular el score de calidad", _score_de, df)
+            score = data_quality_score(df) if score is None else score
+            if ss.cfg["esquema"] in ESQUEMAS_CON_SCORE:
                 st.caption(f"Clasificación del archivo: **{quality_status(score)}**.")
-            render_quality(df, "single", score_override=score)
+            seccion("calcular las estadísticas", render_quality, df, "single", score_override=score)
 
         else:
             original = cleaned_slot("clean")

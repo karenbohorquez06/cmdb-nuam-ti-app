@@ -12,12 +12,13 @@ from streamlit.testing.v1 import AppTest  # noqa: E402
 from tests import fixtures  # noqa: E402
 
 TIEMPO_LIMITE = 120
+APP_PY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py")
 # Las columnas a comparar se eligen explícitamente (no vienen preseleccionadas).
 COLUMNAS_A_COMPARAR = ["Nombre", "Responsable / Correo", "Cantidad Total", "Fecha Compra", "Pais"]
 
 
 def _abrir():
-    app = AppTest.from_file("app.py", default_timeout=TIEMPO_LIMITE)
+    app = AppTest.from_file(APP_PY, default_timeout=TIEMPO_LIMITE)
     app.run()
     _sin_errores(app, "inicio")
     return app
@@ -117,6 +118,32 @@ def test_las_tolerancias_refrescan_los_resultados():
         "al pasar a clave, la columna sale de la comparación"
 
 
+def test_un_fallo_en_la_validacion_no_tumba_la_pagina():
+    """Si las reglas del esquema fallan, la comparación debe seguir mostrándose."""
+    import validators
+
+    original = validators.run_validation
+    validators.run_validation = lambda *a, **k: (_ for _ in ()).throw(
+        TypeError("fallo simulado en las reglas"))
+    try:
+        app = _abrir()
+        _cargar(app, {"old": ("archivo1.csv", fixtures.CSV_A),
+                      "new": ("archivo2.csv", fixtures.CSV_B)})
+        _siguiente(app)
+        _siguiente(app)
+        app.multiselect(key="rules_keys").set_value(["ID"]).run()
+        app.multiselect(key="rules_cols").set_value(COLUMNAS_A_COMPARAR).run()
+        _siguiente(app)
+    finally:
+        validators.run_validation = original
+
+    assert not app.exception, "el fallo debe quedar contenido en su sección"
+    mensajes = " ".join(e.value for e in app.error)
+    assert "reglas del esquema" in mensajes, "el error debe decir qué sección falló"
+    inclusion = [m.value for m in app.markdown if "inclusion-card" in m.value]
+    assert inclusion, "la comparación debe seguir mostrándose pese al fallo de validación"
+
+
 def _recorrer_modo(modo, slot, archivo):
     app = _abrir()
     app.sidebar.radio[0].set_value(modo).run()
@@ -158,6 +185,27 @@ def test_excel_multihoja_con_avisos_preventivos():
     assert "Celdas combinadas" in titulos
     assert "Columnas ocultas" in titulos
     assert any(s.label == "Hoja / pestaña" for s in app.selectbox), "falta el selector de hoja"
+
+def test_sin_identidad_de_iis_se_bloquea_el_acceso():
+    """Con AUTH_MODE=iis y sin la cabecera del usuario, la página no muestra la aplicación."""
+    import configuracion
+    anterior = {k: os.environ.get(k) for k in ("APP_ENV", "LOG_DIR")}
+    os.environ["APP_ENV"] = "testing"
+    os.environ["LOG_DIR"] = os.path.join(os.path.dirname(APP_PY), "logs")
+    configuracion.actual.cache_clear()
+    try:
+        app = AppTest.from_file(APP_PY, default_timeout=TIEMPO_LIMITE)
+        app.run()
+    finally:
+        for k, val in anterior.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+        configuracion.actual.cache_clear()
+    assert not app.exception
+    assert any("Acceso no autorizado" in e.value for e in app.error)
+    assert not app.radio, "no debe mostrarse el asistente"
 
 
 if __name__ == "__main__":

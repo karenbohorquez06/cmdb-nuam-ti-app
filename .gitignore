@@ -28,3 +28,9 @@ reporte_comparacion.xlsx
 Thumbs.db
 .idea/
 .vscode/
+
+# Despliegue
+.env
+logs/
+dist/
+wheels/
